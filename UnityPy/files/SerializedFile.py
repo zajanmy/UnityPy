@@ -343,6 +343,11 @@ class SerializedFile(File.File):
         if header.version >= 5:
             self.userInformation = reader.read_string_to_null()
 
+        # Remember the original on-disk layout so that save() can reproduce it
+        # (object order, per-file object alignment, data_offset padding and
+        # trailing bytes). See _capture_layout().
+        self._capture_layout()
+
         # read the asset_bundles to get the containers
         for obj in self.objects.values():
             if obj.type == ClassIDType.AssetBundle:
@@ -456,6 +461,159 @@ class SerializedFile(File.File):
 
         return cab
 
+    def _capture_layout(self) -> None:
+        """Record layout details of the file as it was read.
+
+        Unity does not use one single object alignment: most versions align
+        object data to 8 bytes, but Unity 6 files may align to 16 bytes, and
+        even within one Unity 6 build some files use 8 and others 16. Some
+        files also pad the data section start (data_offset) to 4096 instead of
+        16. Re-deriving these values on save corrupts such files, so the
+        original layout is detected here and reused by save().
+        """
+        header = self.header
+        self._orig_object_order = list(self.objects.keys())
+        # physical order of object data (may differ from the object table order)
+        self._orig_data_order = [o.path_id for o in sorted(self.objects.values(), key=lambda o: o.byte_start)]
+        self._orig_object_pos = {}
+        self._orig_data_offset = header.data_offset
+        self._orig_metadata_size = header.metadata_size
+        self._orig_trailing = b""
+        align = None
+        try:
+            data_offset = header.data_offset
+            by_offset = sorted(self.objects.values(), key=lambda o: o.byte_start)
+            prev_end = 0
+            saw_8_only = False
+            saw_16_only = False
+            for obj in by_offset:
+                rel = obj.byte_start - data_offset
+                self._orig_object_pos[obj.path_id] = (rel, obj.byte_size)
+                if rel % 8:
+                    continue
+                if rel % 16 == 8:
+                    saw_8_only = True
+                need8 = (prev_end + 7) & ~7
+                need16 = (prev_end + 15) & ~15
+                if rel == need16 and need16 != need8:
+                    saw_16_only = True
+                prev_end = rel + obj.byte_size
+            if saw_8_only:
+                align = 8
+            elif saw_16_only:
+                align = 16
+            if by_offset:
+                last_end = max(o.byte_start + o.byte_size for o in by_offset)
+                file_len = header.file_size or self.reader.Length
+                if last_end <= file_len <= self.reader.Length:
+                    pos = self.reader.Position
+                    self.reader.Position = last_end
+                    self._orig_trailing = self.reader.read_bytes(file_len - last_end)
+                    self.reader.Position = pos
+        except Exception:
+            align = None
+        self._object_alignment = align
+
+    def _get_object_alignment(self) -> int:
+        align = getattr(self, "_object_alignment", None)
+        if align:
+            return align
+        # Ambiguous (no gap proves 8 or 16): keep UnityPy's historical 8-byte
+        # alignment for older versions; Unity 6 files that are ambiguous are
+        # written with 16 only if every original object start is 16-aligned
+        # and the Unity version is 6000 or newer. Otherwise use 8.
+        try:
+            major = self.version.major
+        except Exception:
+            major = 0
+        if major >= 6000 and self.objects:
+            do = self.header.data_offset
+            if all((o.byte_start - do) % 16 == 0 for o in self.objects.values()):
+                return 16
+        return 8
+
+    def _layout_unchanged(self, order) -> bool:
+        """True if all objects keep their original size and the set is unchanged."""
+        orig = getattr(self, "_orig_object_pos", None)
+        if not orig or len(orig) != len(self.objects):
+            return False
+        for pid in order:
+            obj = self.objects[pid]
+            info = orig.get(pid)
+            if info is None:
+                return False
+            size = len(obj.data) if obj.data is not None else obj.byte_size
+            if size != info[1]:
+                return False
+        return True
+
+    @staticmethod
+    def _order_by(objects, order):
+        if order is None:
+            return sorted(objects.values(), key=lambda x: x.path_id)
+        seen = set()
+        result = []
+        for pid in order:
+            obj = objects.get(pid)
+            if obj is not None and pid not in seen:
+                result.append(obj)
+                seen.add(pid)
+        for pid in sorted(objects.keys()):
+            if pid not in seen:
+                result.append(objects[pid])
+        return result
+
+    def _ordered_objects(self):
+        """Objects in the original object-table order."""
+        return self._order_by(self.objects, getattr(self, "_orig_object_order", None))
+
+    def _data_ordered_objects(self):
+        """Objects in the original physical (data offset) order."""
+        order = getattr(self, "_orig_data_order", None)
+        if order is None:
+            order = getattr(self, "_orig_object_order", None)
+        return self._order_by(self.objects, order)
+
+    @staticmethod
+    def _object_data(obj) -> bytes:
+        if obj.data is not None:
+            return obj.data
+        obj.reset()
+        return obj.reader.read(obj.byte_size)
+
+    def _write_object_info(self, obj, header, writer, rel: int, size: int) -> None:
+        """Write one object-table entry (same layout as ObjectReader.write)."""
+        if obj.assets_file.big_id_enabled:
+            writer.write_long(obj.path_id)
+        elif header.version < 14:
+            writer.write_int(obj.path_id)
+        else:
+            writer.align_stream()
+            writer.write_long(obj.path_id)
+
+        if header.version >= 22:
+            writer.write_long(rel)
+        else:
+            writer.write_u_int(rel)
+
+        writer.write_u_int(size)
+        writer.write_int(obj.type_id)
+
+        if header.version < 16:
+            writer.write_u_short(obj.class_id)
+
+        if header.version < 11:
+            assert obj.is_destroyed is not None
+            writer.write_u_short(obj.is_destroyed)
+
+        if 11 <= header.version < 17:
+            assert obj.serialized_type is not None
+            writer.write_short(obj.serialized_type.script_type_index)
+
+        if header.version == 15 or header.version == 16:
+            assert obj.is_stripped is not None
+            writer.write_byte(obj.is_stripped)
+
     def save(self, packer: Optional[str] = None) -> bytes:
         # 1. header -> has to be delayed until the very end
         # 2. data -> types, objects, scripts, ...
@@ -484,9 +642,33 @@ class SerializedFile(File.File):
 
         # ReadObjects
         meta_writer.write_int(len(self.objects))
-        for obj in sorted(self.objects.values(), key=lambda x: x.path_id):
-            obj.write(header, meta_writer, data_writer)
-            data_writer.align_stream(8)
+        ordered = self._ordered_objects()  # object table order
+        data_ordered = self._data_ordered_objects()  # physical order
+        keep_layout = self._layout_unchanged([o.path_id for o in ordered])
+        alignment = self._get_object_alignment()
+        orig_pos = getattr(self, "_orig_object_pos", {}) or {}
+        # lay out object data in physical order
+        placed = {}  # path_id -> (relative offset, size)
+        for obj in data_ordered:
+            if keep_layout:
+                # identical object sizes: restore the original offsets exactly
+                target = orig_pos[obj.path_id][0]
+                if target > data_writer.Position:
+                    data_writer.write(b"\0" * (target - data_writer.Position))
+            else:
+                data_writer.align_stream(alignment)
+            data = self._object_data(obj)
+            placed[obj.path_id] = (data_writer.Position, len(data))
+            data_writer.write(data)
+        if keep_layout:
+            orig_end = (self.header.file_size or 0) - self._orig_data_offset
+            trailing = getattr(self, "_orig_trailing", b"")
+            if orig_end > data_writer.Position and trailing:
+                data_writer.write(trailing[: orig_end - data_writer.Position])
+        # write the object table in table order
+        for obj in ordered:
+            rel, size = placed[obj.path_id]
+            self._write_object_info(obj, header, meta_writer, rel, size)
 
         # Read Scripts
         if header.version >= 11:
@@ -550,7 +732,33 @@ class SerializedFile(File.File):
                 writer.write_long(self.unknown)
 
             writer.write_bytes(meta_writer.bytes)
-            writer.align_stream(16)
+            orig_do = getattr(self, "_orig_data_offset", None)
+            if (
+                orig_do is not None
+                and orig_do > data_offset
+                and orig_do >= writer.Position
+                and (keep_layout or metadata_size == getattr(self, "_orig_metadata_size", None))
+            ):
+                # e.g. data section padded to 4096 in some files
+                data_offset = orig_do
+                file_size = data_offset + data_size
+                # patch the header fields written above
+                end_pos = writer.Position
+                if header.version < 22:
+                    writer.Position = 4
+                    writer.write_u_int(file_size)
+                    writer.Position = 12
+                    writer.write_u_int(data_offset)
+                else:
+                    writer.Position = 24
+                    writer.write_long(file_size)
+                    writer.Position = 32
+                    writer.write_long(data_offset)
+                writer.Position = end_pos
+            if data_offset > writer.Position:
+                writer.write(b"\0" * (data_offset - writer.Position))
+            else:
+                writer.align_stream(16)
             writer.write_bytes(data_writer.bytes)
 
         else:

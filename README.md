@@ -10,6 +10,22 @@ A Unity asset extractor for Python based on [AssetStudio](https://github.com/Per
 
 Next to extraction, UnityPy also supports editing Unity assets.
 
+> [!NOTE]
+> **Fork note — Unity 6 `SerializedFile.save()` layout preservation**
+>
+> This fork (`zajanmy/UnityPy`) keeps `SerializedFile.save()` from corrupting
+> Unity 6 (`6000.x`) assets that upstream rewrites incorrectly. On save it now:
+>
+> - Detects and preserves **per-file object alignment** (8 or 16 bytes; both occur in Unity 6)
+> - Preserves large **`data_offset` padding** (e.g. 4096-byte aligned data sections)
+> - Preserves **trailing bytes** after the last object up to `header.file_size`
+> - Preserves **object-table order** separately from **physical object-data order**
+>   (instead of re-sorting by `path_id`)
+>
+> Unchanged files round-trip byte-identically; when object sizes change, data is
+> re-laid out using the detected alignment. Covered by
+> `tests/test_serializedfile_layout.py`.
+
 If you need advice or if you want to talk about (game) data-mining,
 feel free to join the [UnityPy Discord](https://discord.gg/C6txv7M).
 
